@@ -208,116 +208,424 @@ static bool shouldCodecThrow(jboolean flush, UErrorCode error) {
     }
 }
 
-static jint NativeConverter_encode(JNIEnv* env, jclass, jlong address,
-        jcharArray source, jint sourceEnd, jbyteArray target, jint targetEnd,
-        jintArray data, jboolean flush) {
+// NativeConverter_encode and NativeConverter_decode convert the spans
+// source[data[0]..sourceEnd) and target[data[1]..targetEnd) in a single ICU
+// call.
+//
+// Each side is staged independently: non-empty spans up to kStackBufferBytes
+// copy only the active slice through a stack buffer via
+// Get/Set<Type>ArrayRegion, avoiding ART's full-array native-heap copy for
+// movable arrays (under ~12 KiB). Empty [0, 0) spans (such as implFlush()) skip
+// JNI array access altogether, and non-zero empty spans skip data copies.
+// Larger spans use Get/Release<Type>ArrayElements directly without
+// Scoped<Type>ArrayRO's unused 1024-element stack buffer and release unmodified
+// targets with JNI_ABORT.
+//
+// Stack buffers are isolated inside noinline helpers so large calls and error
+// paths avoid 4-8 KiB prologue frames and stack-clash probes, and are annotated
+// [[clang::uninitialized]] so -ftrivial-auto-var-init=zero does not zero-fill
+// unused bytes on every call. Keeping a single ICU call over the full span
+// preserves exact results and stateful converter behavior across all paths.
+static constexpr size_t kStackBufferBytes = 4096;
+static_assert(sizeof(UChar) == sizeof(jchar) && alignof(UChar) == alignof(jchar),
+              "UChar and jchar layout mismatch");
+static_assert(sizeof(char) == sizeof(jbyte) && alignof(char) == alignof(jbyte),
+              "char and jbyte layout mismatch");
 
+// Validates that [start, end) lies within a non-null Java array without signed
+// overflow, throwing ArrayIndexOutOfBoundsException on failure.
+static bool validateArraySpan(JNIEnv* env, jarray array, jint start, jint end) {
+    if (start == 0 && end == 0) {
+        // Every non-null Java array has length >= 0, so [0, 0) is always valid.
+        // Avoids a GetArrayLength JNI call on empty spans such as implFlush().
+        return true;
+    }
+    const jsize length = env->GetArrayLength(array);
+    if (start < 0 || end < start || end > length) {
+        jniThrowExceptionFmt(env, "java/lang/ArrayIndexOutOfBoundsException",
+                             "length=%d; start=%d; end=%d", length, start, end);
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+struct EncodeTraits {
+    using SourceArray = jcharArray;
+    using SourceJni = jchar;
+    using SourceIcu = UChar;
+    using TargetArray = jbyteArray;
+    using TargetJni = jbyte;
+    using TargetIcu = char;
+
+    static constexpr size_t kMaxStackSource = kStackBufferBytes / sizeof(SourceIcu);
+    static constexpr size_t kMaxStackTarget = kStackBufferBytes / sizeof(TargetIcu);
+    static constexpr const char* kIcuFuncName = "ucnv_fromUnicode";
+
+    static void getSourceRegion(JNIEnv* env, jcharArray arr, jint start, jint len, jchar* buf) {
+        env->GetCharArrayRegion(arr, start, len, buf);
+    }
+    static jchar* getSourceElements(JNIEnv* env, jcharArray arr) {
+        return env->GetCharArrayElements(arr, NULL);
+    }
+    static void releaseSourceElements(JNIEnv* env, jcharArray arr, jchar* elems, jint mode) {
+        env->ReleaseCharArrayElements(arr, elems, mode);
+    }
+
+    static void setTargetRegion(JNIEnv* env, jbyteArray arr, jint start, jint len,
+                                const jbyte* buf) {
+        env->SetByteArrayRegion(arr, start, len, buf);
+    }
+    static jbyte* getTargetElements(JNIEnv* env, jbyteArray arr) {
+        return env->GetByteArrayElements(arr, NULL);
+    }
+    static void releaseTargetElements(JNIEnv* env, jbyteArray arr, jbyte* elems, jint mode) {
+        env->ReleaseByteArrayElements(arr, elems, mode);
+    }
+
+    static void convert(UConverter* cnv, char** target, const char* targetLimit,
+                        const UChar** source, const UChar* sourceLimit, jboolean flush,
+                        UErrorCode* errorCode) {
+        ucnv_fromUnicode(cnv, target, targetLimit, source, sourceLimit, NULL,
+                         static_cast<UBool>(flush != JNI_FALSE), errorCode);
+    }
+
+    // CharsetEncoderICU expects data[1] as an absolute offset in the target array.
+    static jint targetOffsetResult(jint targetStart, jint written) {
+        return targetStart + written;
+    }
+
+    __attribute__((noinline))
+    static int8_t getInvalidCount(UConverter* cnv, UErrorCode* minorErrorCode) {
+        int8_t count = MAX_REPLACEMENT_LENGTH;
+        [[clang::uninitialized]] UChar invalidUChars[MAX_REPLACEMENT_LENGTH];
+        ucnv_getInvalidUChars(cnv, invalidUChars, &count, minorErrorCode);
+        return count;
+    }
+};
+
+struct DecodeTraits {
+    using SourceArray = jbyteArray;
+    using SourceJni = jbyte;
+    using SourceIcu = char;
+    using TargetArray = jcharArray;
+    using TargetJni = jchar;
+    using TargetIcu = UChar;
+
+    static constexpr size_t kMaxStackSource = kStackBufferBytes / sizeof(SourceIcu);
+    static constexpr size_t kMaxStackTarget = kStackBufferBytes / sizeof(TargetIcu);
+    static constexpr const char* kIcuFuncName = "ucnv_toUnicode";
+
+    static void getSourceRegion(JNIEnv* env, jbyteArray arr, jint start, jint len, jbyte* buf) {
+        env->GetByteArrayRegion(arr, start, len, buf);
+    }
+    static jbyte* getSourceElements(JNIEnv* env, jbyteArray arr) {
+        return env->GetByteArrayElements(arr, NULL);
+    }
+    static void releaseSourceElements(JNIEnv* env, jbyteArray arr, jbyte* elems, jint mode) {
+        env->ReleaseByteArrayElements(arr, elems, mode);
+    }
+
+    static void setTargetRegion(JNIEnv* env, jcharArray arr, jint start, jint len,
+                                const jchar* buf) {
+        env->SetCharArrayRegion(arr, start, len, buf);
+    }
+    static jchar* getTargetElements(JNIEnv* env, jcharArray arr) {
+        return env->GetCharArrayElements(arr, NULL);
+    }
+    static void releaseTargetElements(JNIEnv* env, jcharArray arr, jchar* elems, jint mode) {
+        env->ReleaseCharArrayElements(arr, elems, mode);
+    }
+
+    static void convert(UConverter* cnv, UChar** target, const UChar* targetLimit,
+                        const char** source, const char* sourceLimit, jboolean flush,
+                        UErrorCode* errorCode) {
+        ucnv_toUnicode(cnv, target, targetLimit, source, sourceLimit, NULL,
+                       static_cast<UBool>(flush != JNI_FALSE), errorCode);
+    }
+
+    // CharsetDecoderICU expects data[1] as a count relative to targetStart.
+    static jint targetOffsetResult(jint /*targetStart*/, jint written) {
+        return written;
+    }
+
+    __attribute__((noinline))
+    static int8_t getInvalidCount(UConverter* cnv, UErrorCode* minorErrorCode) {
+        int8_t count = MAX_REPLACEMENT_LENGTH;
+        [[clang::uninitialized]] char invalidBytes[MAX_REPLACEMENT_LENGTH];
+        ucnv_getInvalidChars(cnv, invalidBytes, &count, minorErrorCode);
+        return count;
+    }
+};
+
+// RAII wrapper for Get/Release<Type>ArrayElements on read-only source spans
+// exceeding kStackBufferBytes. Avoids Scoped<Type>ArrayRO's unused 1024-element
+// inline stack buffer.
+template <typename Traits>
+class ScopedSourceElements {
+  public:
+    ScopedSourceElements(JNIEnv* env, typename Traits::SourceArray array)
+        : env_(env), array_(array), elements_(NULL) {}
+
+    ScopedSourceElements(const ScopedSourceElements&) = delete;
+    ScopedSourceElements& operator=(const ScopedSourceElements&) = delete;
+
+    ~ScopedSourceElements() {
+        if (elements_ != NULL) {
+            Traits::releaseSourceElements(env_, array_, elements_, JNI_ABORT);
+        }
+    }
+
+    bool acquire() {
+        elements_ = Traits::getSourceElements(env_, array_);
+        if (elements_ == NULL) {
+            if (!env_->ExceptionCheck()) {
+                maybeThrowIcuException(env_, "uSource", U_ILLEGAL_ARGUMENT_ERROR);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    const typename Traits::SourceIcu* data() const {
+        return reinterpret_cast<const typename Traits::SourceIcu*>(elements_);
+    }
+
+  private:
+    JNIEnv* const env_;
+    const typename Traits::SourceArray array_;
+    typename Traits::SourceJni* elements_;
+};
+
+// RAII wrapper for Get/Release<Type>ArrayElements on target spans exceeding
+// kStackBufferBytes. Defaults to JNI_ABORT so unmodified target arrays skip
+// copy-back on release; call commit() only when output elements were written.
+template <typename Traits>
+class ScopedTargetElements {
+  public:
+    ScopedTargetElements(JNIEnv* env, typename Traits::TargetArray array)
+        : env_(env), array_(array), elements_(NULL), release_mode_(JNI_ABORT) {}
+
+    ScopedTargetElements(const ScopedTargetElements&) = delete;
+    ScopedTargetElements& operator=(const ScopedTargetElements&) = delete;
+
+    ~ScopedTargetElements() {
+        if (elements_ != NULL) {
+            Traits::releaseTargetElements(env_, array_, elements_, release_mode_);
+        }
+    }
+
+    bool acquire() {
+        elements_ = Traits::getTargetElements(env_, array_);
+        if (elements_ == NULL) {
+            if (!env_->ExceptionCheck()) {
+                maybeThrowIcuException(env_, "uTarget", U_ILLEGAL_ARGUMENT_ERROR);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    typename Traits::TargetIcu* data() const {
+        return reinterpret_cast<typename Traits::TargetIcu*>(elements_);
+    }
+
+    void commit() { release_mode_ = 0; }
+
+  private:
+    JNIEnv* const env_;
+    const typename Traits::TargetArray array_;
+    typename Traits::TargetJni* elements_;
+    jint release_mode_;
+};
+
+}  // namespace
+
+template <typename Traits>
+__attribute__((noinline))
+static bool runWithTargetStack(
+        JNIEnv* env, UConverter* cnv,
+        const typename Traits::SourceIcu* srcBegin, jint sourceLength,
+        typename Traits::TargetArray target, jint targetStart, jint targetLength,
+        jboolean flush, jint* consumedOut, jint* writtenOut, UErrorCode* errorCode) {
+    [[clang::uninitialized]] typename Traits::TargetIcu targetBuf[Traits::kMaxStackTarget];
+    const typename Traits::SourceIcu* srcPtr = srcBegin;
+    typename Traits::TargetIcu* dstPtr = targetBuf;
+    Traits::convert(cnv, &dstPtr, targetBuf + targetLength, &srcPtr, srcBegin + sourceLength,
+                    flush, errorCode);
+    const jint written = static_cast<jint>(dstPtr - targetBuf);
+    if (written > 0) {
+        Traits::setTargetRegion(env, target, targetStart, written,
+                                reinterpret_cast<const typename Traits::TargetJni*>(targetBuf));
+        if (env->ExceptionCheck()) {
+            return false;
+        }
+    }
+    *consumedOut = static_cast<jint>(srcPtr - srcBegin);
+    *writtenOut = written;
+    return true;
+}
+
+template <typename Traits>
+static bool runWithTarget(
+        JNIEnv* env, UConverter* cnv,
+        const typename Traits::SourceIcu* srcBegin, jint sourceLength,
+        typename Traits::TargetArray target, jint targetStart, jint targetLength,
+        jboolean flush, jint* consumedOut, jint* writtenOut, UErrorCode* errorCode) {
+    if (targetLength > 0 && static_cast<size_t>(targetLength) <= Traits::kMaxStackTarget) {
+        return runWithTargetStack<Traits>(env, cnv, srcBegin, sourceLength, target, targetStart,
+                                          targetLength, flush, consumedOut, writtenOut, errorCode);
+    }
+    typename Traits::TargetIcu emptyTarget = 0;
+    ScopedTargetElements<Traits> targetElements(env, target);
+    typename Traits::TargetIcu* dstBegin = &emptyTarget;
+    if (targetLength > 0) {
+        if (!targetElements.acquire()) {
+            return false;
+        }
+        dstBegin = targetElements.data() + targetStart;
+    }
+    const typename Traits::SourceIcu* srcPtr = srcBegin;
+    typename Traits::TargetIcu* dstPtr = dstBegin;
+    Traits::convert(cnv, &dstPtr, dstBegin + targetLength, &srcPtr, srcBegin + sourceLength,
+                    flush, errorCode);
+    const jint written = static_cast<jint>(dstPtr - dstBegin);
+    if (written > 0) {
+        targetElements.commit();
+    }
+    *consumedOut = static_cast<jint>(srcPtr - srcBegin);
+    *writtenOut = written;
+    return true;
+}
+
+template <typename Traits>
+__attribute__((noinline))
+static bool runWithSourceStack(
+        JNIEnv* env, UConverter* cnv,
+        typename Traits::SourceArray source, jint sourceStart, jint sourceLength,
+        typename Traits::TargetArray target, jint targetStart, jint targetLength,
+        jboolean flush, jint* consumedOut, jint* writtenOut, UErrorCode* errorCode) {
+    [[clang::uninitialized]] typename Traits::SourceIcu sourceBuf[Traits::kMaxStackSource];
+    Traits::getSourceRegion(env, source, sourceStart, sourceLength,
+                            reinterpret_cast<typename Traits::SourceJni*>(sourceBuf));
+    if (env->ExceptionCheck()) {
+        return false;
+    }
+    return runWithTarget<Traits>(env, cnv, sourceBuf, sourceLength, target, targetStart,
+                                 targetLength, flush, consumedOut, writtenOut, errorCode);
+}
+
+template <typename Traits>
+static jint convertArray(JNIEnv* env, jlong address,
+                         typename Traits::SourceArray source, jint sourceEnd,
+                         typename Traits::TargetArray target, jint targetEnd,
+                         jintArray data, jboolean flush) {
     UConverter* cnv = toUConverter(address);
     if (cnv == NULL) {
         maybeThrowIcuException(env, "toUConverter", U_ILLEGAL_ARGUMENT_ERROR);
         return U_ILLEGAL_ARGUMENT_ERROR;
     }
-    ScopedCharArrayRO uSource(env, source);
-    if (uSource.get() == NULL) {
+    if (source == NULL) {
         maybeThrowIcuException(env, "uSource", U_ILLEGAL_ARGUMENT_ERROR);
         return U_ILLEGAL_ARGUMENT_ERROR;
     }
-    ScopedByteArrayRW uTarget(env, target);
-    if (uTarget.get() == NULL) {
+    if (target == NULL) {
         maybeThrowIcuException(env, "uTarget", U_ILLEGAL_ARGUMENT_ERROR);
         return U_ILLEGAL_ARGUMENT_ERROR;
     }
-    ScopedIntArrayRW myData(env, data);
-    if (myData.get() == NULL) {
+    if (data == NULL) {
         maybeThrowIcuException(env, "myData", U_ILLEGAL_ARGUMENT_ERROR);
         return U_ILLEGAL_ARGUMENT_ERROR;
     }
 
-    // Do the conversion.
-    jint* sourceOffset = &myData[0];
-    jint* targetOffset = &myData[1];
-    const jchar* mySource = uSource.get() + *sourceOffset;
-    const UChar* mySourceLimit= reinterpret_cast<const UChar*>(uSource.get()) + sourceEnd;
-    char* cTarget = reinterpret_cast<char*>(uTarget.get() + *targetOffset);
-    const char* cTargetLimit = reinterpret_cast<const char*>(uTarget.get() + targetEnd);
-    UErrorCode errorCode = U_ZERO_ERROR;
-    ucnv_fromUnicode(cnv, &cTarget, cTargetLimit, reinterpret_cast<const UChar**>(&mySource), mySourceLimit, NULL, (UBool) flush, &errorCode);
-    *sourceOffset = (mySource - uSource.get()) - *sourceOffset;
-    *targetOffset = (reinterpret_cast<jbyte*>(cTarget) - uTarget.get());
+    [[clang::uninitialized]] jint myData[3];
+    env->GetIntArrayRegion(data, 0, 3, myData);
+    if (env->ExceptionCheck()) {
+        return U_ILLEGAL_ARGUMENT_ERROR;
+    }
+    const jint sourceStart = myData[0];
+    const jint targetStart = myData[1];
+    if (sourceStart < 0 || sourceEnd < sourceStart) {
+        validateArraySpan(env, source, sourceStart, sourceEnd);
+        return U_ILLEGAL_ARGUMENT_ERROR;
+    }
 
-    // If there was an error, count the problematic characters.
+    const jint sourceLength = sourceEnd - sourceStart;
+    const bool stageSourceOnStack =
+            sourceLength > 0 && static_cast<size_t>(sourceLength) <= Traits::kMaxStackSource;
+    // On the stack-staged source path, Get<Type>ArrayRegion validates
+    // sourceEnd <= source.length before ICU runs, saving a GetArrayLength call.
+    if (!stageSourceOnStack && !validateArraySpan(env, source, sourceStart, sourceEnd)) {
+        return U_ILLEGAL_ARGUMENT_ERROR;
+    }
+    if (!validateArraySpan(env, target, targetStart, targetEnd)) {
+        return U_ILLEGAL_ARGUMENT_ERROR;
+    }
+
+    const jint targetLength = targetEnd - targetStart;
+    jint consumed = 0;
+    jint written = 0;
+    UErrorCode errorCode = U_ZERO_ERROR;
+
+    bool ok;
+    if (stageSourceOnStack) {
+        ok = runWithSourceStack<Traits>(env, cnv, source, sourceStart, sourceLength,
+                                        target, targetStart, targetLength, flush,
+                                        &consumed, &written, &errorCode);
+    } else {
+        const typename Traits::SourceIcu emptySource = 0;
+        ScopedSourceElements<Traits> sourceElements(env, source);
+        const typename Traits::SourceIcu* srcBegin = &emptySource;
+        if (sourceLength > 0) {
+            if (!sourceElements.acquire()) {
+                return U_ILLEGAL_ARGUMENT_ERROR;
+            }
+            srcBegin = sourceElements.data() + sourceStart;
+        }
+        ok = runWithTarget<Traits>(env, cnv, srcBegin, sourceLength, target, targetStart,
+                                   targetLength, flush, &consumed, &written, &errorCode);
+    }
+    if (!ok) {
+        return U_ILLEGAL_ARGUMENT_ERROR;
+    }
+
+    myData[0] = consumed;
+    myData[1] = Traits::targetOffsetResult(targetStart, written);
+
+    // If there was an error, count the problematic input units.
     if (errorCode == U_ILLEGAL_CHAR_FOUND || errorCode == U_INVALID_CHAR_FOUND ||
         errorCode == U_TRUNCATED_CHAR_FOUND) {
-        int8_t invalidUCharCount = 32;
-        UChar invalidUChars[32];
         UErrorCode minorErrorCode = U_ZERO_ERROR;
-        ucnv_getInvalidUChars(cnv, invalidUChars, &invalidUCharCount, &minorErrorCode);
+        const int8_t invalidCount = Traits::getInvalidCount(cnv, &minorErrorCode);
         if (U_SUCCESS(minorErrorCode)) {
-            myData[2] = invalidUCharCount;
+            myData[2] = invalidCount;
         }
+    }
+    env->SetIntArrayRegion(data, 0, 3, myData);
+    if (env->ExceptionCheck()) {
+        return U_ILLEGAL_ARGUMENT_ERROR;
     }
 
     // Managed code handles some cases; throw all other errors.
     if (shouldCodecThrow(flush, errorCode)) {
-        maybeThrowIcuException(env, "ucnv_fromUnicode", errorCode);
+        maybeThrowIcuException(env, Traits::kIcuFuncName, errorCode);
     }
     return errorCode;
+}
+
+static jint NativeConverter_encode(JNIEnv* env, jclass, jlong address,
+        jcharArray source, jint sourceEnd, jbyteArray target, jint targetEnd,
+        jintArray data, jboolean flush) {
+    return convertArray<EncodeTraits>(
+            env, address, source, sourceEnd, target, targetEnd, data, flush);
 }
 
 static jint NativeConverter_decode(JNIEnv* env, jclass, jlong address,
         jbyteArray source, jint sourceEnd, jcharArray target, jint targetEnd,
         jintArray data, jboolean flush) {
-
-    UConverter* cnv = toUConverter(address);
-    if (cnv == NULL) {
-        maybeThrowIcuException(env, "toUConverter", U_ILLEGAL_ARGUMENT_ERROR);
-        return U_ILLEGAL_ARGUMENT_ERROR;
-    }
-    ScopedByteArrayRO uSource(env, source);
-    if (uSource.get() == NULL) {
-        maybeThrowIcuException(env, "uSource", U_ILLEGAL_ARGUMENT_ERROR);
-        return U_ILLEGAL_ARGUMENT_ERROR;
-    }
-    ScopedCharArrayRW uTarget(env, target);
-    if (uTarget.get() == NULL) {
-        maybeThrowIcuException(env, "uTarget", U_ILLEGAL_ARGUMENT_ERROR);
-        return U_ILLEGAL_ARGUMENT_ERROR;
-    }
-    ScopedIntArrayRW myData(env, data);
-    if (myData.get() == NULL) {
-        maybeThrowIcuException(env, "myData", U_ILLEGAL_ARGUMENT_ERROR);
-        return U_ILLEGAL_ARGUMENT_ERROR;
-    }
-
-    // Do the conversion.
-    jint* sourceOffset = &myData[0];
-    jint* targetOffset = &myData[1];
-    const char* mySource = reinterpret_cast<const char*>(uSource.get() + *sourceOffset);
-    const char* mySourceLimit = reinterpret_cast<const char*>(uSource.get() + sourceEnd);
-    UChar* cTarget = reinterpret_cast<UChar*>(uTarget.get()) + *targetOffset;
-    const UChar* cTargetLimit = reinterpret_cast<UChar*>(uTarget.get()) + targetEnd;
-    UErrorCode errorCode = U_ZERO_ERROR;
-    ucnv_toUnicode(cnv, &cTarget, cTargetLimit, &mySource, mySourceLimit, NULL, flush, &errorCode);
-    *sourceOffset = mySource - reinterpret_cast<const char*>(uSource.get()) - *sourceOffset;
-    *targetOffset = cTarget - reinterpret_cast<UChar*>(uTarget.get()) - *targetOffset;
-
-    // If there was an error, count the problematic bytes.
-    if (errorCode == U_ILLEGAL_CHAR_FOUND || errorCode == U_INVALID_CHAR_FOUND ||
-        errorCode == U_TRUNCATED_CHAR_FOUND) {
-        int8_t invalidByteCount = 32;
-        char invalidBytes[32] = {'\0'};
-        UErrorCode minorErrorCode = U_ZERO_ERROR;
-        ucnv_getInvalidChars(cnv, invalidBytes, &invalidByteCount, &minorErrorCode);
-        if (U_SUCCESS(minorErrorCode)) {
-            myData[2] = invalidByteCount;
-        }
-    }
-
-    // Managed code handles some cases; throw all other errors.
-    if (shouldCodecThrow(flush, errorCode)) {
-        maybeThrowIcuException(env, "ucnv_toUnicode", errorCode);
-    }
-    return errorCode;
+    return convertArray<DecodeTraits>(
+            env, address, source, sourceEnd, target, targetEnd, data, flush);
 }
 
 static void NativeConverter_resetByteToChar(JNIEnv*, jclass, jlong address) {
